@@ -357,7 +357,8 @@ detachedHead = false
 	buf = bytes.NewBuffer(nil)
 	buf.WriteString("#!/bin/bash\n")
 	buf.WriteString("set -euxo pipefail\n")
-	buf.WriteString(fmt.Sprintf("git clone -n %s code\n", job.CloneURL))
+	// Git fetches older files when needed.
+	buf.WriteString(fmt.Sprintf("git clone -n --filter=blob:none %s code\n", job.CloneURL))
 	buf.WriteString("cd code\n")
 	buf.WriteString(fmt.Sprintf("git checkout %s\n", job.SHA))
 	buf.WriteString(fmt.Sprintf("exec %s\n", job.Script))
