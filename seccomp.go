@@ -90,6 +90,7 @@ func ciSeccompProfile(logMode bool) *specs.LinuxSeccomp {
 			// scheduling (just what rayon/tokio need)
 			"sched_yield",
 			"sched_getaffinity", "sched_setaffinity",
+			"sched_getparam", "sched_getscheduler", // read-only
 			"getpriority", "setpriority",
 
 			// time
@@ -116,7 +117,7 @@ func ciSeccompProfile(logMode bool) *specs.LinuxSeccomp {
 			"lseek",
 			"fsync", "fdatasync", "sync", "syncfs", "sync_file_range",
 			"fallocate", "ftruncate", "truncate",
-			"copy_file_range", "sendfile", "splice",
+			"copy_file_range", "sendfile", "splice", "tee",
 			"fadvise64",
 			"readahead",
 
@@ -308,10 +309,20 @@ func ciSeccompProfile(logMode bool) *specs.LinuxSeccomp {
 		// BLK*, LOOP_*, DM_*, NS_GET_*, BTRFS_IOC_*, SIOCS*. If a build
 		// trips on EPERM from ioctl, strace will name the cmd; add it here.
 
+		// Ptys; newer glibc uses TCGETS2/TCSETS2.
+		ioctlAllow(0x5401),     // TCGETS
+		ioctlAllow(0x5402),     // TCSETS
+		ioctlAllow(0x802C542A), // TCGETS2
+		ioctlAllow(0x402C542B), // TCSETS2
+		ioctlAllow(0x540B),     // TCFLSH
+		ioctlAllow(0x540C),     // TIOCEXCL
+		ioctlAllow(0x540D),     // TIOCNXCL
+		ioctlAllow(0x80045430), // TIOCGPTN
+		ioctlAllow(0x40045431), // TIOCSPTLCK
+		ioctlAllow(0x5441),     // TIOCGPTPEER
+
 		/*
 			// termios — get/set terminal attributes (every readline/curses user)
-			ioctlAllow(0x5401), // TCGETS
-			ioctlAllow(0x5402), // TCSETS
 			ioctlAllow(0x5403), // TCSETSW
 			ioctlAllow(0x5404), // TCSETSF
 			ioctlAllow(0x5405), // TCGETA
@@ -320,11 +331,8 @@ func ciSeccompProfile(logMode bool) *specs.LinuxSeccomp {
 			ioctlAllow(0x5408), // TCSETAF
 			ioctlAllow(0x5409), // TCSBRK
 			ioctlAllow(0x540A), // TCXONC
-			ioctlAllow(0x540B), // TCFLSH
 
 			// TTY misc — window size, session, fg pgrp, pty allocation
-			ioctlAllow(0x540C), // TIOCEXCL
-			ioctlAllow(0x540D), // TIOCNXCL
 			ioctlAllow(0x540E), // TIOCSCTTY
 			ioctlAllow(0x540F), // TIOCGPGRP
 			ioctlAllow(0x5410), // TIOCSPGRP
@@ -334,9 +342,6 @@ func ciSeccompProfile(logMode bool) *specs.LinuxSeccomp {
 			ioctlAllow(0x5422), // TIOCNOTTY
 			ioctlAllow(0x5424), // TIOCGETD     (note: SETD intentionally not allowed)
 			ioctlAllow(0x5429), // TIOCGSID
-			ioctlAllow(0x80045430), // TIOCGPTN
-			ioctlAllow(0x40045431), // TIOCSPTLCK
-			ioctlAllow(0x5441),     // TIOCGPTPEER
 		*/
 
 		// FD/file generic — glibc & stdlib internals
