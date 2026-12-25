@@ -28,7 +28,7 @@ This project is actively maintained only for the goal of running [Embassy](https
   - Webhook secret: Generate a long and secure random string. For example with `pwgen -s 32`.
   - Callback URL: The url, with `/auth/callback` added. e.g. `https://bender.example.com/auth/callback`. This is only needed for "Log in with GitHub" in the web UI, see below.
   - Repository permissions
-    - Commit statuses: Read and write
+    - Checks: Read and write. This also sends the events for the "Re-run" buttons.
     - Contents: Read-only
     - Pull requests: Read-only
   - Subscribe to events

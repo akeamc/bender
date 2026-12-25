@@ -21,16 +21,28 @@ var (
 	statusRetryGiveUp = 2 * time.Hour
 )
 
-// statusKey identifies one commit status on GitHub. GitHub only keeps the
-// latest state per key, so that's the granularity updates are ordered at.
-type statusKey struct {
-	owner, repo, sha, context string
-}
+// checkState is a check run's status, or its conclusion once it's completed.
+type checkState string
+
+const (
+	checkQueued     checkState = "queued"
+	checkInProgress checkState = "in_progress"
+	checkSuccess    checkState = "success"
+	checkFailure    checkState = "failure"
+	checkCancelled  checkState = "cancelled"
+)
+
+// GitHub doesn't document its limit on titles, so stay well below 255.
+const checkTitleMax = 140
 
 type statusUpdate struct {
-	gh     *github.Client
-	jobID  string
-	status github.RepoStatus
+	gh          *github.Client
+	job         *Job
+	owner, repo string
+	url         string
+	state       checkState
+	title       string
+	at          time.Time
 }
 
 type statusSlot struct {
@@ -41,30 +53,30 @@ type statusSlot struct {
 	wake chan struct{}
 }
 
-// statusSender posts commit statuses to GitHub in the background, retrying
+// statusSender posts check runs to GitHub in the background, retrying
 // transient failures with exponential backoff.
 //
-// There's at most one worker per statusKey, which sends updates strictly one
+// There's at most one worker per job, which sends updates strictly one
 // after another, so an older update can never land after a newer one: if an
-// earlier "pending" is still being retried when the final "success" is set,
-// the worker drops the "pending" and sends the "success" instead.
+// earlier "queued" is still being retried when the final "success" is set,
+// the worker drops the "queued" and sends the "success" instead.
 //
 // The zero value is ready to use.
 type statusSender struct {
 	mu    sync.Mutex
-	slots map[statusKey]*statusSlot
+	slots map[*Job]*statusSlot
 }
 
-func (ss *statusSender) set(key statusKey, u *statusUpdate) {
+func (ss *statusSender) set(u *statusUpdate) {
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
 
 	if ss.slots == nil {
-		ss.slots = make(map[statusKey]*statusSlot)
+		ss.slots = make(map[*Job]*statusSlot)
 	}
-	slot, ok := ss.slots[key]
+	slot, ok := ss.slots[u.job]
 	if ok {
-		// A worker is already running for this key; hand it the new update.
+		// A worker is already running for this job; hand it the new update.
 		slot.next = u
 		select {
 		case slot.wake <- struct{}{}:
@@ -73,19 +85,19 @@ func (ss *statusSender) set(key statusKey, u *statusUpdate) {
 		return
 	}
 	slot = &statusSlot{next: u, wake: make(chan struct{}, 1)}
-	ss.slots[key] = slot
-	go ss.worker(key, slot)
+	ss.slots[u.job] = slot
+	go ss.worker(u.job, slot)
 }
 
 // take returns the next update to send, or nil (removing the slot, so the
 // worker exits) if there is none.
-func (ss *statusSender) take(key statusKey, slot *statusSlot) *statusUpdate {
+func (ss *statusSender) take(job *Job, slot *statusSlot) *statusUpdate {
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
 	u := slot.next
 	slot.next = nil
 	if u == nil {
-		delete(ss.slots, key)
+		delete(ss.slots, job)
 	}
 	return u
 }
@@ -97,44 +109,44 @@ func (ss *statusSender) superseded(slot *statusSlot) bool {
 	return slot.next != nil
 }
 
-func (ss *statusSender) worker(key statusKey, slot *statusSlot) {
+func (ss *statusSender) worker(job *Job, slot *statusSlot) {
 	for {
-		u := ss.take(key, slot)
+		u := ss.take(job, slot)
 		if u == nil {
 			return
 		}
-		ss.send(key, slot, u)
+		ss.send(slot, u)
 	}
 }
 
 // send posts u, retrying until it succeeds, fails permanently, times out, or
-// a newer update for the same key supersedes it.
-func (ss *statusSender) send(key statusKey, slot *statusSlot, u *statusUpdate) {
+// a newer update for the same job supersedes it.
+func (ss *statusSender) send(slot *statusSlot, u *statusUpdate) {
 	start := time.Now()
 	delay := statusRetryInitialDelay
 	for attempt := 1; ; attempt++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		_, _, err := u.gh.Repositories.CreateStatus(ctx, key.owner, key.repo, key.sha, u.status)
+		err := u.post(ctx)
 		cancel()
 		if err == nil {
 			return
 		}
 		if !isRetryableGithubError(err) {
-			log.Printf("error setting %s status for job %s, not retrying: %v", u.status.GetState(), u.jobID, err)
+			log.Printf("error setting %s status for job %s, not retrying: %v", u.state, u.job.ID, err)
 			return
 		}
 		if time.Since(start)+delay > statusRetryGiveUp {
-			log.Printf("error setting %s status for job %s, giving up after %d attempts: %v", u.status.GetState(), u.jobID, attempt, err)
+			log.Printf("error setting %s status for job %s, giving up after %d attempts: %v", u.state, u.job.ID, attempt, err)
 			return
 		}
-		log.Printf("error setting %s status for job %s (attempt %d), retrying in %s: %v", u.status.GetState(), u.jobID, attempt, delay, err)
+		log.Printf("error setting %s status for job %s (attempt %d), retrying in %s: %v", u.state, u.job.ID, attempt, delay, err)
 
 		select {
 		case <-slot.wake:
 		case <-time.After(delay):
 		}
 		if ss.superseded(slot) {
-			log.Printf("dropping %s status for job %s: superseded by a newer one", u.status.GetState(), u.jobID)
+			log.Printf("dropping %s status for job %s: superseded by a newer one", u.state, u.job.ID)
 			return
 		}
 		delay = min(delay*2, statusRetryMaxDelay)
@@ -153,25 +165,77 @@ func isRetryableGithubError(err error) bool {
 	return true
 }
 
-// setStatus queues a commit status update for the job. It returns
-// immediately; the update is sent (and retried) in the background.
-func (s *Service) setStatus(gh *github.Client, j *Job, state string, description string) {
-	url := fmt.Sprintf("%s/jobs/%s", s.config.ExternalURL, j.ID)
-	ctxName := fmt.Sprintf("ci/%s", j.Name)
-	key := statusKey{
-		owner:   *j.Repo.Owner.Login,
-		repo:    *j.Repo.Name,
-		sha:     j.SHA,
-		context: ctxName,
-	}
-	s.statuses.set(key, &statusUpdate{
-		gh:    gh,
-		jobID: j.ID,
-		status: github.RepoStatus{
-			State:       github.Ptr(state),
-			Context:     github.Ptr(ctxName),
-			Description: github.Ptr(description),
-			TargetURL:   &url,
+// checkRunUpdate adds the start time, which go-github leaves out. Without it
+// GitHub counts the time spent in the queue as run time.
+type checkRunUpdate struct {
+	github.UpdateCheckRunOptions
+	StartedAt *github.Timestamp `json:"started_at,omitempty"`
+}
+
+// post creates the job's check run, or updates it if it exists. Only the job's
+// worker calls it, so checkRunID needs no lock.
+func (u *statusUpdate) post(ctx context.Context) error {
+	opts := checkRunUpdate{
+		UpdateCheckRunOptions: github.UpdateCheckRunOptions{
+			Name:       "ci/" + u.job.Name,
+			DetailsURL: &u.url,
+			ExternalID: github.Ptr(u.job.checkExternalID()),
+			Output:     &github.CheckRunOutput{Title: &u.title, Summary: &u.title},
 		},
+	}
+	switch u.state {
+	case checkQueued:
+		opts.Status = github.Ptr("queued")
+	case checkInProgress:
+		opts.Status = github.Ptr("in_progress")
+		opts.StartedAt = &github.Timestamp{Time: u.at}
+	default:
+		opts.Status = github.Ptr("completed")
+		opts.Conclusion = github.Ptr(string(u.state))
+		opts.CompletedAt = &github.Timestamp{Time: u.at}
+	}
+
+	if u.job.checkRunID == 0 {
+		run, _, err := u.gh.Checks.CreateCheckRun(ctx, u.owner, u.repo, github.CreateCheckRunOptions{
+			Name:        opts.Name,
+			HeadSHA:     u.job.SHA,
+			DetailsURL:  opts.DetailsURL,
+			ExternalID:  opts.ExternalID,
+			Status:      opts.Status,
+			Conclusion:  opts.Conclusion,
+			StartedAt:   opts.StartedAt,
+			CompletedAt: opts.CompletedAt,
+			Output:      opts.Output,
+		})
+		if err == nil {
+			u.job.checkRunID = run.GetID()
+		}
+		return err
+	}
+
+	path := fmt.Sprintf("repos/%s/%s/check-runs/%d", u.owner, u.repo, u.job.checkRunID)
+	req, err := u.gh.NewRequest(ctx, http.MethodPatch, path, opts)
+	if err != nil {
+		return err
+	}
+	_, err = u.gh.Do(req, nil)
+	return err
+}
+
+// setStatus queues a check run update for the job. It returns immediately; the
+// update is sent (and retried) in the background.
+func (s *Service) setStatus(gh *github.Client, j *Job, state checkState, title string) {
+	if r := []rune(title); len(r) > checkTitleMax {
+		title = string(r[:checkTitleMax-1]) + "…"
+	}
+	s.statuses.set(&statusUpdate{
+		gh:    gh,
+		job:   j,
+		owner: *j.Repo.Owner.Login,
+		repo:  *j.Repo.Name,
+		url:   fmt.Sprintf("%s/jobs/%s", s.config.ExternalURL, j.ID),
+		state: state,
+		title: title,
+		at:    time.Now(),
 	})
 }

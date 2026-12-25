@@ -492,12 +492,6 @@ func (s *Service) processWebhook(ctx context.Context, eventType string, payload 
 			return nil
 		}
 
-		cacheBranch := branch
-		if m := regexp.MustCompile("^gh-readonly-queue/([^/]+)/").FindStringSubmatch(branch); m != nil {
-			cacheBranch = m[1]
-			log.Printf("branch '%s' is from merge queue, using target branch '%s' for cache", branch, cacheBranch)
-		}
-
 		if e.HeadCommit == nil {
 			// This is a branch deletion, so jobs for it are pointless now. This
 			// notably happens when a PR is removed from the merge queue: GitHub
@@ -517,42 +511,13 @@ func (s *Service) processWebhook(ctx context.Context, eventType string, payload 
 		}
 
 		log.Printf("[webhook] Creating push event: branch=%s, sha=%s", branch, *e.HeadCommit.ID)
-		events = append(events, &Event{
-			Event: "push",
-			Attributes: map[string]string{
-				"branch": branch,
-			},
-			Repo:           getRepoFromPushEvent(e),
-			SHA:            *e.HeadCommit.ID,
-			InstallationID: *e.Installation.ID,
-			Cache: []string{
-				fmt.Sprintf("branch-%s", cacheBranch),
-				fmt.Sprintf("branch-%s", *e.Repo.DefaultBranch),
-			},
-			Trusted: true,
-		})
+		events = append(events, pushEvent(getRepoFromPushEvent(e), branch, *e.HeadCommit.ID, *e.Installation.ID))
 	case *github.PullRequestEvent:
 		log.Printf("[webhook] Processing PullRequestEvent: repo=%s, action=%s, pr=#%d", *e.Repo.FullName, *e.Action, *e.PullRequest.Number)
 		switch *e.Action {
 		case "opened", "synchronize":
 			log.Printf("[webhook] Creating pull_request event: pr=#%d, sha=%s, trusted=%v", *e.PullRequest.Number, *e.PullRequest.Head.SHA, isPRTrusted(e.Repo, e.PullRequest))
-			events = append(events, &Event{
-				Event: "pull_request",
-				Attributes: map[string]string{
-					"branch": *e.PullRequest.Base.Ref,
-				},
-				Repo:           e.Repo,
-				PullRequest:    e.PullRequest,
-				CloneURL:       *e.PullRequest.Head.Repo.CloneURL,
-				SHA:            *e.PullRequest.Head.SHA,
-				InstallationID: *e.Installation.ID,
-				Cache: []string{
-					fmt.Sprintf("pr-%d", *e.PullRequest.Number),
-					fmt.Sprintf("branch-%s", *e.PullRequest.Base.Ref),
-					fmt.Sprintf("branch-%s", *e.Repo.DefaultBranch),
-				},
-				Trusted: isPRTrusted(e.Repo, e.PullRequest),
-			})
+			events = append(events, pullRequestEvent(e.Repo, e.PullRequest, *e.Installation.ID))
 		case "closed":
 			// Kill all jobs from this PR
 			log.Printf("Killing all jobs for PR #%d in %s/%s", *e.PullRequest.Number, *e.Repo.Owner.Login, *e.Repo.Name)
@@ -578,6 +543,24 @@ func (s *Service) processWebhook(ctx context.Context, eventType string, payload 
 			if err != nil {
 				log.Printf("[webhook] failed handling commands: %v", err)
 			}
+		}
+	case *github.CheckRunEvent:
+		log.Printf("[webhook] Processing CheckRunEvent: repo=%s, action=%s, check=%s", e.Repo.GetFullName(), e.GetAction(), e.CheckRun.GetName())
+		if e.GetAction() == "rerequested" {
+			event, err := s.rerunEvent(ctx, gh, e.Repo, e.CheckRun, installationID)
+			if err != nil {
+				return err
+			}
+			events = append(events, event)
+		}
+	case *github.CheckSuiteEvent:
+		log.Printf("[webhook] Processing CheckSuiteEvent: repo=%s, action=%s", e.Repo.GetFullName(), e.GetAction())
+		if e.GetAction() == "rerequested" {
+			reruns, err := s.rerunSuite(ctx, gh, e.Repo, e.CheckSuite, installationID)
+			if err != nil {
+				return err
+			}
+			events = append(events, reruns...)
 		}
 	default:
 		log.Printf("[webhook] Unhandled event type: %T", ee)
@@ -680,23 +663,7 @@ func (s *Service) handleCommand(ctx context.Context, gh *github.Client, outEvent
 			return err
 		}
 
-		*outEvents = append(*outEvents, &Event{
-			Event: "pull_request",
-			Attributes: map[string]string{
-				"branch": *pr.Base.Ref,
-			},
-			Repo:           e.Repo,
-			PullRequest:    pr,
-			CloneURL:       *pr.Head.Repo.CloneURL,
-			SHA:            *pr.Head.SHA,
-			InstallationID: *e.Installation.ID,
-			Cache: []string{
-				fmt.Sprintf("pr-%d", *pr.Number),
-				fmt.Sprintf("branch-%s", *pr.Base.Ref),
-				fmt.Sprintf("branch-%s", *e.Repo.DefaultBranch),
-			},
-			Trusted: isPRTrusted(e.Repo, pr),
-		})
+		*outEvents = append(*outEvents, pullRequestEvent(e.Repo, pr, *e.Installation.ID))
 		return nil
 	default:
 		return errors.Errorf("unknown command '%s'", dir.Args[0])
@@ -722,6 +689,9 @@ func (s *Service) handleEvent(ctx context.Context, gh *github.Client, event *Eve
 
 	for _, f := range dir {
 		if *f.Type != "file" {
+			continue
+		}
+		if event.Rerun != "" && event.Rerun != removeExtension(*f.Name) {
 			continue
 		}
 
@@ -768,6 +738,10 @@ func (s *Service) handleEvent(ctx context.Context, gh *github.Client, event *Eve
 			dedupMode := meta.Dedup
 			if dedupMode == DedupNone && event.Event == "pull_request" {
 				dedupMode = DedupKill
+			}
+			// Rerunning an old commit must not cancel a newer one's job.
+			if event.Rerun != "" {
+				dedupMode = DedupNone
 			}
 
 			jobs = append(jobs, &Job{

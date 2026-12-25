@@ -66,7 +66,7 @@ func (q *Queue) enqueueJobs(jobs []*Job, s *Service) {
 		if err != nil {
 			log.Printf("error creating github client for status update: %v", err)
 		} else {
-			s.setStatus(gh, job, "pending", "Job enqueued")
+			s.setStatus(gh, job, checkQueued, "Waiting for other jobs")
 		}
 	}
 

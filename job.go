@@ -58,6 +58,9 @@ type Event struct {
 	//    "pr-1234", "branch-foo", "branch-main"
 	Cache []string `json:"-"`
 
+	// Rerun is the one job to start again, or "" for all that match.
+	Rerun string `json:"-"`
+
 	// If true, secrets will be mounted.
 	Trusted bool `json:"-"`
 }
@@ -100,6 +103,7 @@ type Job struct {
 	CooldownReadyAt time.Time          `json:"-"` // When the cooldown expires and job can actually start
 	cancelFunc      context.CancelFunc `json:"-"` // Function to cancel this job
 	cancelReason    string             `json:"-"` // Why this job was canceled, if it was. Guarded by the queue mutex.
+	checkRunID      int64              `json:"-"` // GitHub's check run, 0 until created. Owned by the status worker.
 }
 
 // Cancel cancels the job if it's running
@@ -144,7 +148,7 @@ func (s *Service) postCancelStatuses(jobs []*Job, reason string) {
 			log.Printf("error creating github client for cancel status: %v", err)
 			continue
 		}
-		s.setStatus(gh, job, "failure", fmt.Sprintf("Canceled: %s", reason))
+		s.setStatus(gh, job, checkCancelled, fmt.Sprintf("Canceled: %s", reason))
 	}
 }
 
@@ -172,7 +176,7 @@ func (s *Service) runJob(ctx context.Context, job *Job) {
 		return
 	}
 
-	s.setStatus(gh, job, "pending", "Job is running...")
+	s.setStatus(gh, job, checkInProgress, "Running")
 
 	err = nopanic(func() error {
 		return s.runJobInner(jobCtx, job, gh, logs)
@@ -180,21 +184,22 @@ func (s *Service) runJob(ctx context.Context, job *Job) {
 
 	duration := formatDuration(time.Since(job.StartedAt))
 
-	result := "success"
+	result := checkSuccess
 	description := fmt.Sprintf("Completed in %s", duration)
 	if err != nil {
 		log.Printf("job run failed: %v", err)
-		result = "failure"
+		result = checkFailure
 		if reason := s.queue.cancelReason(job); reason != "" {
 			// Say why in the log too. Otherwise all the log shows is whatever
 			// error the cancellation happened to surface ("context canceled"),
 			// which doesn't tell the reader anyone canceled it, let alone who.
+			result = checkCancelled
 			fmt.Fprintf(logs, "job canceled: %s\n", reason)
 			description = fmt.Sprintf("Canceled after %s: %s", duration, reason)
 		} else {
 			fmt.Fprintf(logs, "run failed: %v\n", err)
-			// The duration goes before the error: GitHub truncates status
-			// descriptions at 140 chars and the error can be arbitrarily long.
+			// The duration goes before the error: setStatus cuts long titles
+			// and the error can be arbitrarily long.
 			description = fmt.Sprintf("Failed in %s: %v", duration, err)
 		}
 	}
