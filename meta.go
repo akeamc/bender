@@ -52,7 +52,7 @@ func parseDirective(src string) (*Directive, error) {
 	whitespace := regexp.MustCompile("^[ \t\n]+")
 	item := "(\"(?:\\\\.|[^\\\\\\\"])*\"|[^ !~=;\t\n\"\\\\]*)"
 	condition := regexp.MustCompile("^" + item + "(=|!=|~=|!~=)" + item)
-	arg := regexp.MustCompile("^" + item)
+	arg := regexp.MustCompile("^(?:(![^ !~=;\t\n\"\\\\]+)|" + item + ")")
 
 	t := []byte(src)
 
@@ -81,11 +81,11 @@ func parseDirective(src string) (*Directive, error) {
 			})
 
 			t = t[len(m[0]):]
-		} else if m := arg.FindSubmatch(t); m != nil {
+		} else if m := arg.FindSubmatch(t); m != nil && len(m[0]) > 0 {
 			if len(res.Conditions) > 0 {
 				return nil, errors.Errorf("positional argument after condition argument: %s", t)
 			}
-			arg, err := unstring(string(m[1]))
+			arg, err := unstring(string(m[1]) + string(m[2]))
 			if err != nil {
 				return nil, err
 			}
@@ -177,6 +177,7 @@ type Meta struct {
 	Cooldown        time.Duration // Cooldown duration before job can start
 	Permissions     map[string]string
 	PermissionRepos []string
+	Paths           []string // Files the job depends on
 }
 
 type MetaEvent struct {
@@ -253,6 +254,15 @@ func parseMeta(content string) (*Meta, error) {
 			}
 
 			res.PermissionRepos = append(res.PermissionRepos, directive.Args[1])
+		case "paths":
+			if len(directive.Args) < 2 {
+				return nil, errors.Errorf("line %d: 'paths' directive needs a path", lineNum)
+			}
+			if len(directive.Conditions) != 0 {
+				return nil, errors.Errorf("line %d: 'paths' directive cannot have conditions", lineNum)
+			}
+
+			res.Paths = append(res.Paths, directive.Args[1:]...)
 		case "priority":
 			if len(directive.Args) != 2 {
 				return nil, errors.Errorf("line %d: 'priority' directive must have exactly one argument", lineNum)

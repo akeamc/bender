@@ -30,6 +30,7 @@ const (
 	checkSuccess    checkState = "success"
 	checkFailure    checkState = "failure"
 	checkCancelled  checkState = "cancelled"
+	checkSkipped    checkState = "skipped"
 )
 
 // GitHub doesn't document its limit on titles, so stay well below 255.

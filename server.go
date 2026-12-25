@@ -663,7 +663,9 @@ func (s *Service) handleCommand(ctx context.Context, gh *github.Client, outEvent
 			return err
 		}
 
-		*outEvents = append(*outEvents, pullRequestEvent(e.Repo, pr, *e.Installation.ID))
+		event := pullRequestEvent(e.Repo, pr, *e.Installation.ID)
+		event.Manual = true
+		*outEvents = append(*outEvents, event)
 		return nil
 	default:
 		return errors.Errorf("unknown command '%s'", dir.Args[0])
@@ -686,6 +688,7 @@ func (s *Service) handleEvent(ctx context.Context, gh *github.Client, event *Eve
 	}
 
 	var jobs []*Job
+	comparer := &commitComparer{gh: gh, event: event, seen: map[string]*github.CommitsComparison{}}
 
 	for _, f := range dir {
 		if *f.Type != "file" {
@@ -708,6 +711,17 @@ func (s *Service) handleEvent(ctx context.Context, gh *github.Client, event *Eve
 		meta, err := parseMeta(content)
 		if err != nil {
 			log.Printf("failed to parse meta for file '%s': %v", *f.Name, err)
+			if !strings.HasPrefix(content, "#!") {
+				continue
+			}
+			jobs = append(jobs, &Job{
+				ID:            makeJobID(),
+				Event:         event,
+				Name:          removeExtension(*f.Name),
+				Script:        *f.Path,
+				Verdict:       checkFailure,
+				VerdictReason: fmt.Sprintf("Invalid job: %v", err),
+			})
 			continue
 		}
 
@@ -744,7 +758,7 @@ func (s *Service) handleEvent(ctx context.Context, gh *github.Client, event *Eve
 				dedupMode = DedupNone
 			}
 
-			jobs = append(jobs, &Job{
+			job := &Job{
 				ID:              makeJobID(),
 				Event:           event,
 				Name:            removeExtension(*f.Name),
@@ -754,7 +768,11 @@ func (s *Service) handleEvent(ctx context.Context, gh *github.Client, event *Eve
 				Script:          *f.Path,
 				Permissions:     meta.Permissions,
 				PermissionRepos: meta.PermissionRepos,
-			})
+			}
+			if reason := s.skipReason(ctx, comparer, job, meta.Paths); reason != "" {
+				job.Verdict, job.VerdictReason = checkSkipped, reason
+			}
+			jobs = append(jobs, job)
 		}
 	}
 

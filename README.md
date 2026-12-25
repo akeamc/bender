@@ -66,6 +66,20 @@ github:
 
 - Run `bender -c config.toml`
 
+## Skipping irrelevant jobs
+
+A job with a `paths` directive only runs when a file it lists has changed:
+
+```bash
+#!/bin/bash
+## on push
+## paths firmware *Cargo.toml !firmware/docs
+```
+
+Patterns work like Git pathspecs: a directory covers everything in it, `*` also matches `/`, and `!` excludes. The job's own script and subdirectories of `.github/ci` always count.
+
+Bender compares with the job's last passing commit on the branch, or on the default branch. If neither is an ancestor, it compares with the merge base. Skipped jobs never enter the queue, and get a `skipped` check. Reruns and `bender run` always run the job.
+
 ## Web UI login
 
 The dashboard is public and read-only. To let people cancel jobs from it, add the

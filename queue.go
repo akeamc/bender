@@ -65,6 +65,8 @@ func (q *Queue) enqueueJobs(jobs []*Job, s *Service) {
 		gh, err := s.githubClient(job.InstallationID)
 		if err != nil {
 			log.Printf("error creating github client for status update: %v", err)
+		} else if job.Verdict != "" {
+			s.postVerdict(gh, job)
 		} else {
 			s.setStatus(gh, job, checkQueued, "Waiting for other jobs")
 		}
@@ -87,8 +89,11 @@ func (q *Queue) enqueueJobs(jobs []*Job, s *Service) {
 		go s.postCancelStatuses(superseded, dedupCancelReason)
 	}
 
-	// Add all jobs to the queue
-	q.jobs = append(q.jobs, jobs...)
+	for _, job := range jobs {
+		if job.Verdict == "" {
+			q.jobs = append(q.jobs, job)
+		}
+	}
 
 	// Signal the scheduler (once for all jobs)
 	q.schedulerCond.Signal()

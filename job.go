@@ -61,6 +61,9 @@ type Event struct {
 	// Rerun is the one job to start again, or "" for all that match.
 	Rerun string `json:"-"`
 
+	// Manual jobs always run.
+	Manual bool `json:"-"`
+
 	// If true, secrets will be mounted.
 	Trusted bool `json:"-"`
 }
@@ -94,6 +97,10 @@ type Job struct {
 	Script          string            `json:"-"`
 	Permissions     map[string]string `json:"-"`
 	PermissionRepos []string          `json:"-"`
+
+	// Set when Bender settles the job itself
+	Verdict       checkState `json:"-"`
+	VerdictReason string     `json:"-"`
 
 	// Internal fields for job management
 	State           JobState           `json:"-"` // Current state of the job
@@ -152,6 +159,16 @@ func (s *Service) postCancelStatuses(jobs []*Job, reason string) {
 	}
 }
 
+// postVerdict reports a job that never runs.
+func (s *Service) postVerdict(gh *github.Client, job *Job) {
+	log.Printf("Job %s (%s) %s: %s", job.ID, job.Name, job.Verdict, job.VerdictReason)
+	path := filepath.Join(s.config.DataDir, "logs", job.ID)
+	if err := os.WriteFile(path, []byte(job.VerdictReason+"\n"), 0600); err != nil {
+		log.Printf("error writing log file: %v", err)
+	}
+	s.setStatus(gh, job, job.Verdict, job.VerdictReason)
+}
+
 func (s *Service) runJob(ctx context.Context, job *Job) {
 	// Create a cancellable context for this job
 	jobCtx, cancel := context.WithCancel(ctx)
@@ -202,6 +219,13 @@ func (s *Service) runJob(ctx context.Context, job *Job) {
 			// and the error can be arbitrarily long.
 			description = fmt.Sprintf("Failed in %s: %v", duration, err)
 		}
+	}
+
+	switch result {
+	case checkSuccess:
+		s.recordPassedCommit(job)
+	case checkFailure:
+		s.forgetPassedCommit(job)
 	}
 
 	fmt.Fprintf(logs, "job %s in %s\n", result, duration)
