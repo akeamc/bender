@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"html"
 	"html/template"
 	"io"
 	"log"
@@ -404,6 +403,7 @@ func (s *Service) HandleJobLogs(w http.ResponseWriter, r *http.Request) {
 		</head>
 		<body>
 			<div id="main">`)
+	var colors ansiWriter
 	for {
 		n, err := f.Read(buf)
 		if err != nil && !errors.Is(err, io.EOF) {
@@ -424,8 +424,7 @@ func (s *Service) HandleJobLogs(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		escaped := html.EscapeString(string(buf[:n]))
-		_, err = io.WriteString(w, escaped)
+		_, err = io.WriteString(w, colors.convert(string(buf[:n])))
 		if err != nil {
 			log.Printf("failed to send logs: %v", err)
 			http.Error(w, http.StatusText(500), 500)

@@ -496,6 +496,9 @@ detachedHead = false
 			oci.WithEnv([]string{
 				"HOME=/ci",
 				"GITHUB_TOKEN=" + token,
+				// The log page shows colors.
+				"CARGO_TERM_COLOR=always",
+				"FORCE_COLOR=1",
 			}),
 			oci.WithCgroup(jobCGroup.CgroupsPath),
 			oci.WithHostNamespace(specs.NetworkNamespace), // TODO network sandboxing
