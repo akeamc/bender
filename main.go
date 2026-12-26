@@ -146,6 +146,7 @@ func main() {
 
 	go s.cacheGCRun()
 	go s.deliveryPollRun()
+	go s.scheduleRun()
 
 	s.serverRun()
 }

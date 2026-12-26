@@ -235,6 +235,12 @@ func parseMeta(content string) (*Meta, error) {
 				Conditions: directive.Conditions,
 			}
 
+			if event.Event == "schedule" {
+				if err := checkSchedule(event.Conditions); err != nil {
+					return nil, errors.Errorf("line %d: %v", lineNum, err)
+				}
+			}
+
 			res.Events = append(res.Events, event)
 		case "permission":
 			if len(directive.Args) != 3 {

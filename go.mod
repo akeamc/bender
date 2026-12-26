@@ -11,6 +11,7 @@ require (
 	github.com/miekg/dns v1.1.72
 	github.com/opencontainers/image-spec v1.1.1
 	github.com/opencontainers/runtime-spec v1.3.0
+	github.com/robfig/cron/v3 v3.0.1
 	github.com/sqlbunny/errors v0.0.0-20240412190848-de27f7820cce
 	golang.org/x/sys v0.47.0
 	gopkg.in/yaml.v3 v3.0.1

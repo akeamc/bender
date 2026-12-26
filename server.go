@@ -672,11 +672,16 @@ func (s *Service) handleCommand(ctx context.Context, gh *github.Client, outEvent
 	}
 }
 
-func (s *Service) handleEvent(ctx context.Context, gh *github.Client, event *Event) ([]*Job, error) {
+type ciScript struct {
+	name, path, content string
+}
+
+// readScripts returns every script if only is "".
+func readScripts(ctx context.Context, gh *github.Client, repo *github.Repository, sha, only string) ([]ciScript, error) {
 	getOpts := &github.RepositoryContentGetOptions{
-		Ref: event.SHA,
+		Ref: sha,
 	}
-	_, dir, _, err := gh.Repositories.GetContents(ctx, *event.Repo.Owner.Login, *event.Repo.Name, ".github/ci", getOpts)
+	_, dir, _, err := gh.Repositories.GetContents(ctx, *repo.Owner.Login, *repo.Name, ".github/ci", getOpts)
 	if is404(err) {
 		log.Printf("`.github/ci` directory does not exist")
 		return nil, nil
@@ -687,18 +692,14 @@ func (s *Service) handleEvent(ctx context.Context, gh *github.Client, event *Eve
 		return nil, nil
 	}
 
-	var jobs []*Job
-	comparer := &commitComparer{gh: gh, event: event, seen: map[string]*github.CommitsComparison{}}
-
+	var scripts []ciScript
 	for _, f := range dir {
-		if *f.Type != "file" {
-			continue
-		}
-		if event.Rerun != "" && event.Rerun != removeExtension(*f.Name) {
+		name := removeExtension(*f.Name)
+		if *f.Type != "file" || only != "" && only != name {
 			continue
 		}
 
-		file, _, _, err := gh.Repositories.GetContents(ctx, *event.Repo.Owner.Login, *event.Repo.Name, *f.Path, getOpts)
+		file, _, _, err := gh.Repositories.GetContents(ctx, *repo.Owner.Login, *repo.Name, *f.Path, getOpts)
 		if err != nil {
 			return nil, err
 		}
@@ -707,18 +708,32 @@ func (s *Service) handleEvent(ctx context.Context, gh *github.Client, event *Eve
 		if err != nil {
 			return nil, err
 		}
+		scripts = append(scripts, ciScript{name: name, path: *f.Path, content: content})
+	}
+	return scripts, nil
+}
 
-		meta, err := parseMeta(content)
+func (s *Service) handleEvent(ctx context.Context, gh *github.Client, event *Event) ([]*Job, error) {
+	scripts, err := readScripts(ctx, gh, event.Repo, event.SHA, event.Rerun)
+	if err != nil {
+		return nil, err
+	}
+
+	var jobs []*Job
+	comparer := &commitComparer{gh: gh, event: event, seen: map[string]*github.CommitsComparison{}}
+
+	for _, script := range scripts {
+		meta, err := parseMeta(script.content)
 		if err != nil {
-			log.Printf("failed to parse meta for file '%s': %v", *f.Name, err)
-			if !strings.HasPrefix(content, "#!") {
+			log.Printf("failed to parse meta for file '%s': %v", script.path, err)
+			if !strings.HasPrefix(script.content, "#!") {
 				continue
 			}
 			jobs = append(jobs, &Job{
 				ID:            makeJobID(),
 				Event:         event,
-				Name:          removeExtension(*f.Name),
-				Script:        *f.Path,
+				Name:          script.name,
+				Script:        script.path,
 				Verdict:       checkFailure,
 				VerdictReason: fmt.Sprintf("Invalid job: %v", err),
 			})
@@ -761,11 +776,11 @@ func (s *Service) handleEvent(ctx context.Context, gh *github.Client, event *Eve
 			job := &Job{
 				ID:              makeJobID(),
 				Event:           event,
-				Name:            removeExtension(*f.Name),
+				Name:            script.name,
 				Priority:        meta.Priority,
 				Dedup:           dedupMode,
 				Cooldown:        meta.Cooldown,
-				Script:          *f.Path,
+				Script:          script.path,
 				Permissions:     meta.Permissions,
 				PermissionRepos: meta.PermissionRepos,
 			}

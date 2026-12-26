@@ -80,6 +80,19 @@ Patterns work like Git pathspecs: a directory covers everything in it, `*` also 
 
 Bender compares with the job's last passing commit on the branch, or on the default branch. If neither is an ancestor, it compares with the merge base. Skipped jobs never enter the queue, and get a `skipped` check. Reruns and `bender run` always run the job.
 
+## Scheduled jobs
+
+A job with `on schedule` runs on the default branch at the times in a cron expression, in UTC:
+
+```bash
+#!/bin/bash
+## on push
+## on schedule cron="0 4 * * *"
+## paths *Cargo.lock
+```
+
+Scheduled runs ignore `paths`. Bender looks for due jobs every 5 minutes, so they can start that much late. After downtime, a missed job runs once.
+
 ## Web UI login
 
 The dashboard is public and read-only. To let people cancel jobs from it, add the

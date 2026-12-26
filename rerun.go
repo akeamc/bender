@@ -58,6 +58,9 @@ func (j *Job) checkExternalID() string {
 	if j.PullRequest != nil {
 		return fmt.Sprintf("pull_request/%d", j.PullRequest.GetNumber())
 	}
+	if j.Event.Event == "schedule" {
+		return "schedule/" + j.Attributes["cron"]
+	}
 	return "push/" + j.Attributes["branch"]
 }
 
@@ -74,6 +77,8 @@ func (s *Service) rerunEvent(ctx context.Context, gh *github.Client, repo *githu
 	switch kind {
 	case "push":
 		event = pushEvent(repo, value, run.GetHeadSHA(), installationID)
+	case "schedule":
+		event = scheduleEvent(repo, run.GetHeadSHA(), value, installationID)
 	case "pull_request":
 		number, err := strconv.Atoi(value)
 		if err != nil {
