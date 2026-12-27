@@ -110,7 +110,15 @@ type Job struct {
 	CooldownReadyAt time.Time          `json:"-"` // When the cooldown expires and job can actually start
 	cancelFunc      context.CancelFunc `json:"-"` // Function to cancel this job
 	cancelReason    string             `json:"-"` // Why this job was canceled, if it was. Guarded by the queue mutex.
+	token           string             `json:"-"` // Kept out of the check page.
+	memoryPeak      string             `json:"-"`
 	checkRunID      int64              `json:"-"` // GitHub's check run, 0 until created. Owned by the status worker.
+}
+
+// jobReport feeds the check page.
+type jobReport struct {
+	memoryPeak  string
+	annotations []*github.CheckRunAnnotation
 }
 
 // Cancel cancels the job if it's running
@@ -195,9 +203,20 @@ func (s *Service) runJob(ctx context.Context, job *Job) {
 
 	s.setStatus(gh, job, checkInProgress, "Running")
 
-	err = nopanic(func() error {
-		return s.runJobInner(jobCtx, job, gh, logs)
+	// showLog needs the token to mask it.
+	err = nopanic(func() (err error) {
+		job.token, err = s.getRepoToken(jobCtx, job)
+		return err
 	})
+	var report jobReport
+	if err == nil {
+		stopLog := s.showLog(gh, job, logs)
+		err = nopanic(func() error {
+			return s.runJobInner(jobCtx, job, gh, logs, &report)
+		})
+		stopLog()
+	}
+	job.memoryPeak = report.memoryPeak
 
 	duration := formatDuration(time.Since(job.StartedAt))
 
@@ -230,16 +249,10 @@ func (s *Service) runJob(ctx context.Context, job *Job) {
 
 	fmt.Fprintf(logs, "job %s in %s\n", result, duration)
 
-	s.setStatus(gh, job, result, description)
+	s.setStatus(gh, job, result, description, report.annotations...)
 }
 
-func (s *Service) runJobInner(ctx context.Context, job *Job, gh *github.Client, logs *os.File) error {
-	token, err := s.getRepoToken(ctx, job)
-	if err != nil {
-		return err
-	}
-	log.Printf("repo token: %s", token)
-
+func (s *Service) runJobInner(ctx context.Context, job *Job, gh *github.Client, logs *os.File, report *jobReport) error {
 	ctx = namespaces.WithNamespace(ctx, "bender")
 
 	image, err := s.containerd.GetImage(ctx, s.config.Image)
@@ -353,7 +366,7 @@ func (s *Service) runJobInner(ctx context.Context, job *Job, gh *github.Client, 
 
 	buf := bytes.NewBuffer(nil)
 	buf.WriteString("machine github.com\nlogin x-access-token\npassword ")
-	buf.WriteString(token)
+	buf.WriteString(job.token)
 	err = os.WriteFile(filepath.Join(home, ".netrc"), buf.Bytes(), 0600)
 	if err != nil {
 		return err
@@ -495,10 +508,11 @@ detachedHead = false
 			oci.WithEnv(imageConfig.Config.Env),
 			oci.WithEnv([]string{
 				"HOME=/ci",
-				"GITHUB_TOKEN=" + token,
+				"GITHUB_TOKEN=" + job.token,
 				// The log page shows colors.
 				"CARGO_TERM_COLOR=always",
 				"FORCE_COLOR=1",
+				"BENDER_ANNOTATIONS=/ci/annotations.jsonl",
 			}),
 			oci.WithCgroup(jobCGroup.CgroupsPath),
 			oci.WithHostNamespace(specs.NetworkNamespace), // TODO network sandboxing
@@ -571,6 +585,7 @@ detachedHead = false
 	status := <-statusC
 
 	if peak := s.memoryPeak(jobCGroup); peak != "" {
+		report.memoryPeak = peak
 		fmt.Fprintf(logs, "job memory peak: %s\n", peak)
 		log.Printf("job %s memory peak: %s", job.ID, peak)
 	}
@@ -607,6 +622,12 @@ detachedHead = false
 		if err != nil {
 			log.Printf("failed to move artifact dir: %v", err)
 		}
+	}
+
+	report.annotations, err = readAnnotations(filepath.Join(home, "annotations.jsonl"), logs)
+	if err != nil {
+		log.Printf("failed to read annotations: %v", err)
+		fmt.Fprintf(logs, "failed to read annotations: %v\n", err)
 	}
 
 	// Post github comment

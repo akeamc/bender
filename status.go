@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -43,7 +45,11 @@ type statusUpdate struct {
 	url         string
 	state       checkState
 	title       string
+	summary     string
+	text        string
 	at          time.Time
+	annotations []*github.CheckRunAnnotation // Not yet sent.
+	posted      bool                         // Only annotations are left.
 }
 
 type statusSlot struct {
@@ -127,10 +133,13 @@ func (ss *statusSender) send(slot *statusSlot, u *statusUpdate) {
 	delay := statusRetryInitialDelay
 	for attempt := 1; ; attempt++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		err := u.post(ctx)
+		err := u.step(ctx)
 		cancel()
 		if err == nil {
-			return
+			if len(u.annotations) == 0 {
+				return
+			}
+			continue
 		}
 		if !isRetryableGithubError(err) {
 			log.Printf("error setting %s status for job %s, not retrying: %v", u.state, u.job.ID, err)
@@ -173,6 +182,33 @@ type checkRunUpdate struct {
 	StartedAt *github.Timestamp `json:"started_at,omitempty"`
 }
 
+func (u *statusUpdate) output(annotations []*github.CheckRunAnnotation) *github.CheckRunOutput {
+	o := &github.CheckRunOutput{Title: &u.title, Summary: &u.summary, Annotations: annotations}
+	if u.text != "" {
+		o.Text = &u.text
+	}
+	return o
+}
+
+// step never resends a batch: GitHub appends.
+func (u *statusUpdate) step(ctx context.Context) error {
+	if !u.posted {
+		err := u.post(ctx)
+		u.posted = err == nil
+		return err
+	}
+
+	n := min(len(u.annotations), annotationBatch)
+	_, _, err := u.gh.Checks.UpdateCheckRun(ctx, u.owner, u.repo, u.job.checkRunID, github.UpdateCheckRunOptions{
+		Name:   "ci/" + u.job.Name,
+		Output: u.output(u.annotations[:n]),
+	})
+	if err == nil {
+		u.annotations = u.annotations[n:]
+	}
+	return err
+}
+
 // post creates the job's check run, or updates it if it exists. Only the job's
 // worker calls it, so checkRunID needs no lock.
 func (u *statusUpdate) post(ctx context.Context) error {
@@ -181,7 +217,7 @@ func (u *statusUpdate) post(ctx context.Context) error {
 			Name:       "ci/" + u.job.Name,
 			DetailsURL: &u.url,
 			ExternalID: github.Ptr(u.job.checkExternalID()),
-			Output:     &github.CheckRunOutput{Title: &u.title, Summary: &u.title},
+			Output:     u.output(nil),
 		},
 	}
 	switch u.state {
@@ -225,18 +261,61 @@ func (u *statusUpdate) post(ctx context.Context) error {
 
 // setStatus queues a check run update for the job. It returns immediately; the
 // update is sent (and retried) in the background.
-func (s *Service) setStatus(gh *github.Client, j *Job, state checkState, title string) {
+func (s *Service) setStatus(gh *github.Client, j *Job, state checkState, title string, annotations ...*github.CheckRunAnnotation) {
 	if r := []rune(title); len(r) > checkTitleMax {
 		title = string(r[:checkTitleMax-1]) + "…"
+	}
+	now := time.Now()
+	url := fmt.Sprintf("%s/jobs/%s", s.config.ExternalURL, j.ID)
+	text := ""
+	if !j.StartedAt.IsZero() {
+		var err error
+		if text, err = checkLog(filepath.Join(s.config.DataDir, "logs", j.ID), j.token); err != nil {
+			log.Printf("failed to read the log of job %s: %v", j.ID, err)
+		}
+	}
+	at := now
+	if state == checkInProgress && !j.StartedAt.IsZero() {
+		at = j.StartedAt // Repeated while the job runs.
 	}
 	s.statuses.set(&statusUpdate{
 		gh:    gh,
 		job:   j,
 		owner: *j.Repo.Owner.Login,
 		repo:  *j.Repo.Name,
-		url:   fmt.Sprintf("%s/jobs/%s", s.config.ExternalURL, j.ID),
+		url:   url,
 		state: state,
 		title: title,
-		at:    time.Now(),
+		at:    at,
+
+		summary:     checkSummary(j, title, url, now),
+		text:        text,
+		annotations: annotations,
 	})
+}
+
+// Call stop before setting another status.
+func (s *Service) showLog(gh *github.Client, j *Job, logs *os.File) (stop func()) {
+	quit, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(checkLogInterval)
+		defer ticker.Stop()
+		var shown int64
+		for {
+			select {
+			case <-quit:
+				return
+			case <-ticker.C:
+			}
+			if stat, err := logs.Stat(); err == nil && stat.Size() != shown {
+				shown = stat.Size()
+				s.setStatus(gh, j, checkInProgress, "Running")
+			}
+		}
+	}()
+	return func() {
+		close(quit)
+		<-done
+	}
 }

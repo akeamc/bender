@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -105,5 +108,48 @@ func TestStatusSenderUpdatesOneCheckRun(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("no request")
 		}
+	}
+}
+
+func TestShowLog(t *testing.T) {
+	checkLogInterval = 10 * time.Millisecond
+	got := make(chan github.CheckRun, 100)
+	gh := testGithub(t, func(w http.ResponseWriter, r *http.Request) {
+		var run github.CheckRun
+		json.NewDecoder(r.Body).Decode(&run)
+		got <- run
+		w.Write([]byte(`{"id": 7}`))
+	})
+
+	s := &Service{}
+	s.config.DataDir = t.TempDir()
+	os.Mkdir(filepath.Join(s.config.DataDir, "logs"), 0700)
+	logs, err := os.Create(filepath.Join(s.config.DataDir, "logs", "j"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now().Add(-time.Minute).Truncate(time.Second)
+	job := &Job{ID: "j", Name: "test", StartedAt: start, token: "s3cret", Event: pushEvent(testRepo(), "a/b", "sha", 1)}
+
+	stop := s.showLog(gh, job, logs)
+	fmt.Fprintln(logs, "hello s3cret")
+	select {
+	case run := <-got:
+		text := run.GetOutput().GetText()
+		if !strings.Contains(text, "hello ***") || run.GetStatus() != "in_progress" || !run.GetStartedAt().Time.Equal(start) {
+			t.Errorf("got %s %s %q", run.GetStatus(), run.GetStartedAt(), text)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no request")
+	}
+	stop()
+	s.setStatus(gh, job, checkSuccess, "Done")
+	time.Sleep(100 * time.Millisecond)
+	var last github.CheckRun
+	for len(got) > 0 {
+		last = <-got
+	}
+	if last.GetConclusion() != "success" {
+		t.Errorf("the result must come last, got %q", last.GetStatus())
 	}
 }

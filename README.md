@@ -80,6 +80,20 @@ Patterns work like Git pathspecs: a directory covers everything in it, `*` also 
 
 Bender compares with the job's last passing commit on the branch, or on the default branch. If neither is an ancestor, it compares with the merge base. Skipped jobs never enter the queue, and get a `skipped` check. Reruns and `bender run` always run the job.
 
+## Check page
+
+GitHub links each check to its own page first. Bender puts the end of the log there, along with the run time and peak memory, and refreshes it every 15 seconds while the job runs. It masks the job's `GITHUB_TOKEN`, but **anyone who can read the repo can read this log**, so don't print other secrets.
+
+## Annotations
+
+A job can comment on lines of code. GitHub shows the comments on the check and in the pull request's "Files changed" tab. Append one JSON object per line to the file in `$BENDER_ANNOTATIONS`:
+
+```json
+{"path": "src/main.rs", "start_line": 3, "end_line": 3, "annotation_level": "failure", "message": "unused variable"}
+```
+
+The fields are those of [GitHub's API](https://docs.github.com/en/rest/checks/runs#update-a-check-run), and paths start at the root of the repo. Bender sends the first 200 when the job ends, whether it passed or failed, and notes in the log any it had to skip.
+
 ## Scheduled jobs
 
 A job with `on schedule` runs on the default branch at the times in a cron expression, in UTC:
